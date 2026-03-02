@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Bus Passenger Counter with GPS</title>
+    <!-- Tailwind CSS CDN -->
+    <link href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css" rel="stylesheet">
+    <!-- Leaflet CSS -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <!-- Custom CSS -->
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+
+<body class="bg-gray-100 font-sans">
+    <div class="container mx-auto p-6 max-w-3xl bg-white rounded-lg shadow-lg mt-10">
+        <h1 class="text-3xl font-bold text-center text-gray-800 mb-4">Bus Passenger Counter with GPS</h1>
+        <p class="text-center text-gray-600 mb-6">Camera captures at bus stops based on simulated GPS coordinates.</p>
+
+        <!-- Video Feed -->
+        <div class="flex justify-center mb-6">
+            <video id="video" class="rounded-lg shadow-md" width="500" height="400" autoplay></video>
+        </div>
+        <canvas id="canvas" width="500" height="400" style="display: none;"></canvas>
+
+        <!-- Buttons -->
+        <div class="flex justify-center space-x-4 mb-6">
+            <button id="captureBtn"
+                class="bg-blue-500 text-white px-4 py-2 rounded-lg hover:bg-blue-600 transition">Manual Capture</button>
+            <button id="toggleAutoBtn"
+                class="bg-green-500 text-white px-4 py-2 rounded-lg hover:bg-green-600 transition">Start
+                Auto-Capture</button>
+            <button id="startGpsBtn"
+                class="bg-purple-500 text-white px-4 py-2 rounded-lg hover:bg-purple-600 transition">Start GPS
+                Simulation</button>
+            <button id="nextStopBtn"
+                class="bg-yellow-500 text-white px-4 py-2 rounded-lg hover:bg-yellow-600 transition">Next Stop</button>
+            <button id="resetBtn"
+                class="bg-red-500 text-white px-4 py-2 rounded-lg hover:bg-red-600 transition">Reset</button>
+        </div>
+
+        <!-- Loading Spinner -->
+        <div id="spinner" class="spinner"></div>
+
+        <!-- Processed Image and Results -->
+        <img id="processedImage" src="" alt="Processed Image" class="mt-6 mx-auto rounded-lg shadow-md"
+            style="display: none; max-width: 500px;">
+        <p id="result" class="text-center text-lg mt-4 text-gray-800">Passengers: <span id="passengerCount"
+                class="font-semibold">0</span></p>
+        <p id="status" class="text-center text-gray-600 mt-4">Camera loading...</p>
+        <p id="location" class="text-center text-gray-600 mt-2">
+            Current Location: <span id="coords" class="font-semibold">N/A</span> | Nearest Stop: <span id="stopName"
+                class="font-semibold">N/A</span>
+        </p>
+
+        <!-- Map -->
+        <div id="map"></div>
+
+        <!-- History Log -->
+        <div id="historyLog" class="mt-6">
+            <h2 class="text-lg font-semibold text-gray-800 mb-2">Passenger Count History</h2>
+            <ul id="historyList" class="list-disc pl-5 text-gray-700"></ul>
+        </div>
+    </div>
+
+    <!-- Leaflet JS -->
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script>
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const captureBtn = document.getElementById('captureBtn');
+        const toggleAutoBtn = document.getElementById('toggleAutoBtn');
+        const startGpsBtn = document.getElementById('startGpsBtn');
+        const nextStopBtn = document.getElementById('nextStopBtn');
+        const resetBtn = document.getElementById('resetBtn');
+        const processedImage = document.getElementById('processedImage');
+        const passengerCount = document.getElementById('passengerCount');
+        const status = document.getElementById('status');
+        const coordsDisplay = document.getElementById('coords');
+        const stopNameDisplay = document.getElementById('stopName');
+        const spinner = document.getElementById('spinner');
+        const historyList = document.getElementById('historyList');
+        const ctx = canvas.getContext('2d');
+
+        let autoCaptureInterval = null;
+        let isAutoCaptureOn = false;
+        let gpsInterval = null;
+        let map, busMarker, stopMarkers = [];
+        let history = [];
+
+        // Simulated Tamil Nadu bus stops (lat, lon)
+        const busStops = [
+            { name: "Chennai", lat: 13.0827, lon: 80.2707 },
+            { name: "Vellore", lat: 12.9165, lon: 79.1325 },
+            { name: "Coimbatore", lat: 11.0168, lon: 76.9558 },
+            { name: "Madurai", lat: 9.9252, lon: 78.1198 },
+            { name: "Tirunelveli", lat: 8.7139, lon: 77.7567 }
+        ];
+
+        let currentPos = { lat: 13.0827, lon: 80.2707 }; // Start at Chennai
+        let routeIndex = 0;
+
+        // Initialize Leaflet Map
+        function initMap() {
+            map = L.map('map').setView([11.0, 78.0], 7); // Center on Tamil Nadu
+            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+            }).addTo(map);
+
+            // Add bus stops as markers
+            busStops.forEach((stop, index) => {
+                const marker = L.marker([stop.lat, stop.lon])
+                    .addTo(map)
+                    .bindPopup(stop.name)
+                    .on('click', () => moveToStop(index));
+                stopMarkers.push(marker);
+            });
+
+            // Add bus marker
+            busMarker = L.marker([currentPos.lat, currentPos.lon], {
+                icon: L.divIcon({
+                    className: 'bus-icon',
+                    html: '<div style="background-color: red; width: 20px; height: 20px; border-radius: 50%; border: 2px solid white;"></div>',
+                    iconSize: [20, 20]
+                })
+            }).addTo(map);
+
+            updateMap();
+        }
+
+        // Update map and location display
+        function updateMap() {
+            busMarker.setLatLng([currentPos.lat, currentPos.lon]);
+            coordsDisplay.textContent = `${currentPos.lat.toFixed(4)}, ${currentPos.lon.toFixed(4)}`;
+            map.panTo([currentPos.lat, currentPos.lon]);
+        }
+
+        // Access the camera
+        navigator.mediaDevices.getUserMedia({ video: true })
+            .then(stream => {
+                video.srcObject = stream;
+                status.textContent = 'Camera ready.';
+            })
+            .catch(err => {
+                status.textContent = 'Error: Could not access camera. ' + err.message;
+            });
+
+        // Capture and process image
+        async function captureAndProcess() {
+            status.textContent = 'Processing image...';
+            spinner.style.display = 'block';
+            processedImage.style.display = 'none';
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            const imageData = canvas.toDataURL('image/jpeg');
+
+            try {
+                const response = await fetch('/process_image', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ image: imageData })
+                });
+                const result = await response.json();
+                if (response.ok) {
+                    passengerCount.textContent = result.passenger_count;
+                    processedImage.src = result.processed_image;
+                    processedImage.style.display = 'block';
+                    status.textContent = 'Image processed successfully!';
+                    // Log to history
+                    const stopName = stopNameDisplay.textContent || 'Manual Capture';
+                    history.push({ stop: stopName, count: result.passenger_count, time: new Date().toLocaleTimeString() });
+                    updateHistory();
+                } else {
+                    status.textContent = `Error: ${result.error}`;
+                }
+            } catch (error) {
+                status.textContent = 'Error: Failed to process image.';
+                console.error(error);
+            } finally {
+                spinner.style.display = 'none';
+            }
+        }
+
+        // Update history log
+        function updateHistory() {
+            historyList.innerHTML = '';
+            history.forEach(entry => {
+                const li = document.createElement('li');
+                li.textContent = `${entry.time} - ${entry.stop}: ${entry.count} passengers`;
+                historyList.appendChild(li);
+            });
+        }
+
+        // Manual capture
+        captureBtn.addEventListener('click', captureAndProcess);
+
+        // Toggle auto-capture (every 10s)
+        toggleAutoBtn.addEventListener('click', () => {
+            if (isAutoCaptureOn) {
+                clearInterval(autoCaptureInterval);
+                isAutoCaptureOn = false;
+                toggleAutoBtn.textContent = 'Start Auto-Capture';
+                toggleAutoBtn.classList.remove('bg-red-500', 'hover:bg-red-600');
+                toggleAutoBtn.classList.add('bg-green-500', 'hover:bg-green-600');
+                status.textContent = 'Auto-capture stopped.';
+            } else {
+                autoCaptureInterval = setInterval(captureAndProcess, 10000);
+                isAutoCaptureOn = true;
+                toggleAutoBtn.textContent = 'Stop Auto-Capture';
+                toggleAutoBtn.classList.remove('bg-green-500', 'hover:bg-green-600');
+                toggleAutoBtn.classList.add('bg-red-500', 'hover:bg-red-600');
+                captureAndProcess();
+            }
+        });
+
+        // Simple distance check (Euclidean for simplicity)
+        function isNearStop(lat1, lon1, lat2, lon2) {
+            const threshold = 0.01; // ~1km in degrees (rough approximation)
+            return Math.abs(lat1 - lat2) < threshold && Math.abs(lon1 - lon2) < threshold;
+        }
+
+        // Simulate bus movement
+        function simulateGps() {
+            const target = busStops[routeIndex];
+            const stepLat = (target.lat - currentPos.lat) / 20;
+            const stepLon = (target.lon - currentPos.lon) / 20;
+
+            currentPos.lat += stepLat;
+            currentPos.lon += stepLon;
+
+            updateMap();
+
+            // Check if near a stop
+            busStops.forEach(stop => {
+                if (isNearStop(currentPos.lat, currentPos.lon, stop.lat, stop.lon)) {
+                    stopNameDisplay.textContent = stop.name;
+                    status.textContent = `Arrived at ${stop.name}. Capturing image...`;
+                    captureAndProcess();
+                    routeIndex = (routeIndex + 1) % busStops.length; // Move to next stop
+                }
+            });
+        }
+
+        // Move to a specific stop
+        function moveToStop(index) {
+            routeIndex = index;
+            currentPos.lat = busStops[routeIndex].lat;
+            currentPos.lon = busStops[routeIndex].lon;
+            stopNameDisplay.textContent = busStops[routeIndex].name;
+            updateMap();
+            status.textContent = `Moved to ${busStops[routeIndex].name}. Capturing image...`;
+            captureAndProcess();
+        }
+
+        // Start GPS simulation
+        startGpsBtn.addEventListener('click', () => {
+            if (!gpsInterval) {
+                gpsInterval = setInterval(simulateGps, 1000); // Update every 1s
+                startGpsBtn.textContent = 'Stop GPS Simulation';
+                startGpsBtn.classList.remove('bg-purple-500', 'hover:bg-purple-600');
+                startGpsBtn.classList.add('bg-red-500', 'hover:bg-red-600');
+                status.textContent = 'GPS simulation started.';
+            } else {
+                clearInterval(gpsInterval);
+                gpsInterval = null;
+                startGpsBtn.textContent = 'Start GPS Simulation';
+                startGpsBtn.classList.remove('bg-red-500', 'hover:bg-red-600');
+                startGpsBtn.classList.add('bg-purple-500', 'hover:bg-purple-600');
+                status.textContent = 'GPS simulation stopped.';
+            }
+        });
+
+        // Move to next stop manually
+        nextStopBtn.addEventListener('click', () => {
+            if (gpsInterval) {
+                clearInterval(gpsInterval);
+                gpsInterval = null;
+                startGpsBtn.textContent = 'Start GPS Simulation';
+                startGpsBtn.classList.remove('bg-red-500', 'hover:bg-red-600');
+                startGpsBtn.classList.add('bg-purple-500', 'hover:bg-purple-600');
+            }
+            moveToStop(routeIndex);
+            routeIndex = (routeIndex + 1) % busStops.length;
+        });
+
+        // Reset simulation
+        resetBtn.addEventListener('click', () => {
+            if (gpsInterval) {
+                clearInterval(gpsInterval);
+                gpsInterval = null;
+                startGpsBtn.textContent = 'Start GPS Simulation';
+                startGpsBtn.classList.remove('bg-red-500', 'hover:bg-red-600');
+                startGpsBtn.classList.add('bg-purple-500', 'hover:bg-purple-600');
+            }
+            if (isAutoCaptureOn) {
+                clearInterval(autoCaptureInterval);
+                isAutoCaptureOn = false;
+                toggleAutoBtn.textContent = 'Start Auto-Capture';
+                toggleAutoBtn.classList.remove('bg-red-500', 'hover:bg-red-600');
+                toggleAutoBtn.classList.add('bg-green-500', 'hover:bg-green-600');
+            }
+            currentPos = { lat: 13.0827, lon: 80.2707 }; // Reset to Chennai
+            routeIndex = 0;
+            stopNameDisplay.textContent = 'N/A';
+            coordsDisplay.textContent = 'N/A';
+            passengerCount.textContent = '0';
+            processedImage.style.display = 'none';
+            history = [];
+            updateHistory();
+            updateMap();
+            status.textContent = 'Simulation reset.';
+        });
+
+        // Initialize the map on page load
+        initMap();
+    </script>
+</body>
+
+</html>
